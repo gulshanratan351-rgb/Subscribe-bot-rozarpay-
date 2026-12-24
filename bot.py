@@ -14,7 +14,6 @@ RAZORPAY_KEY_ID = os.getenv('RAZORPAY_KEY_ID')
 RAZORPAY_KEY_SECRET = os.getenv('RAZORPAY_KEY_SECRET')
 
 bot = telebot.TeleBot(BOT_TOKEN)
-
 client = MongoClient(MONGO_URI)
 db = client['sub_management']
 
@@ -23,9 +22,7 @@ links_col = db['short_links']
 orders_col = db['razorpay_orders']
 settings_col = db['settings']
 
-razorpay_client = razorpay.Client(
-    auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET)
-)
+razorpay_client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
 
 DEFAULT_PLANS = [
     {"id": "p1", "label": "⚡ 2 Days", "days": 2, "price": 50},
@@ -33,75 +30,40 @@ DEFAULT_PLANS = [
     {"id": "p3", "label": "👑 1 Month", "days": 30, "price": 249},
     {"id": "p4", "label": "💎 3 Months", "days": 90, "price": 649}
 ]
-
-DEFAULT_LOCK_MSG = (
-    "🔒 Membership Required!\n\n"
-    "✨ Upgrade to Prime and unlock premium content instantly.\n\n"
-    "💳 Select your plan below:"
-)
-
+DEFAULT_LOCK_MSG = "🔒 Membership Required!\n\n✨ Upgrade to Prime and unlock premium content instantly.\n\n💳 Select your plan below:"
 DEFAULT_WELCOME_MSG = "👋 Welcome to the Movie Bot!\n\n"
 
 app = Flask(__name__)
 
-
-# ---------------- SETTINGS HELPERS ---------------- #
-
 def get_plans():
     doc = settings_col.find_one({"_id": "plans"})
     if not doc or not doc.get("list"):
-        settings_col.update_one(
-            {"_id": "plans"},
-            {"$set": {"list": DEFAULT_PLANS}},
-            upsert=True
-        )
+        settings_col.update_one({"_id": "plans"}, {"$set": {"list": DEFAULT_PLANS}}, upsert=True)
         return DEFAULT_PLANS
     return doc["list"]
 
-
 def save_plans(plans_list):
-    settings_col.update_one(
-        {"_id": "plans"},
-        {"$set": {"list": plans_list}},
-        upsert=True
-    )
-
+    settings_col.update_one({"_id": "plans"}, {"$set": {"list": plans_list}}, upsert=True)
 
 def get_bot_messages():
     doc = settings_col.find_one({"_id": "messages"})
     if not doc:
-        return {
-            "welcome": DEFAULT_WELCOME_MSG,
-            "lock": DEFAULT_LOCK_MSG
-        }
-    return {
-        "welcome": doc.get("welcome", DEFAULT_WELCOME_MSG),
-        "lock": doc.get("lock", DEFAULT_LOCK_MSG)
-    }
-
+        return {"welcome": DEFAULT_WELCOME_MSG, "lock": DEFAULT_LOCK_MSG}
+    return {"welcome": doc.get("welcome", DEFAULT_WELCOME_MSG), "lock": doc.get("lock", DEFAULT_LOCK_MSG)}
 
 def set_admin_state(state_data):
     if state_data is None:
         settings_col.delete_one({"_id": "admin_state"})
     else:
-        settings_col.update_one(
-            {"_id": "admin_state"},
-            {"$set": {"state": state_data}},
-            upsert=True
-        )
-
+        settings_col.update_one({"_id": "admin_state"}, {"$set": {"state": state_data}}, upsert=True)
 
 def get_admin_state():
     doc = settings_col.find_one({"_id": "admin_state"})
     return doc.get("state") if doc else None
 
-
 def format_days_from_mins(mins):
     mins = int(mins)
-    if mins % 1440 == 0:
-        return f"{mins // 1440} Days"
-    return f"{round(mins / 1440, 2)} Days"
-
+    return f"{mins // 1440} Days" if mins % 1440 == 0 else f"{round(mins / 1440, 2)} Days"
 
 def notify_admin_purchase(order, expiry, source):
     days_text = format_days_from_mins(order['mins'])
@@ -110,122 +72,57 @@ def notify_admin_purchase(order, expiry, source):
     name = order.get('user_name') or "User"
     username = order.get('username')
     user_display = f"{name} (@{username})" if username else name
-
     msg = (
         f"💰 New Prime Purchase!\n\n"
         f"👤 User: {user_display}\n"
-        f"🆔 User ID: `{uid}`\n"
+        f"🆔 User ID: {uid}\n"
         f"💵 Amount: ₹{price}\n"
         f"📅 Plan: {days_text}\n"
         f"⏳ Expiry: {get_expiry_date(expiry)}\n"
         f"⚡ Method: {source}"
     )
-    bot.send_message(ADMIN_ID, msg, parse_mode="Markdown")
-
-
-# ---------------- FLASK ROUTES ---------------- #
+    bot.send_message(ADMIN_ID, msg)
 
 @app.route('/')
 def home():
     return "🚀 Master Bot is Online and Healthy!"
 
-
 @app.route(f"/{BOT_TOKEN}", methods=['POST'])
 def telegram_webhook():
-
     if request.headers.get('content-type') == 'application/json':
-
         json_string = request.get_data().decode('utf-8')
-
         update = telebot.types.Update.de_json(json_string)
-
         bot.process_new_updates([update])
-
         return "OK", 200
-
     return "Forbidden", 403
-
 
 @app.route('/razorpay-webhook', methods=['POST'])
 def razorpay_webhook():
-
     try:
-
         data = json.loads(request.get_data().decode())
-
         if data.get('event') == 'payment_link.paid':
-
             payment_link = data['payload']['payment_link']['entity']
-
             order_id = payment_link['id']
-
-            order = orders_col.find_one_and_delete({
-                "order_id": order_id
-            })
-
+            order = orders_col.find_one_and_delete({"order_id": order_id})
             if order:
-
-                expiry = int(
-                    (
-                        datetime.now() +
-                        timedelta(minutes=int(order['mins']))
-                    ).timestamp()
-                )
-
-                users_col.update_one(
-                    {"user_id": order['user_id']},
-                    {"$set": {"expiry": expiry}},
-                    upsert=True
-                )
-
-                link_data = links_col.find_one({
-                    "file_id": order['fid']
-                })
-
+                expiry = int((datetime.now() + timedelta(minutes=int(order['mins']))).timestamp())
+                users_col.update_one({"user_id": order['user_id']}, {"$set": {"expiry": expiry}}, upsert=True)
+                link_data = links_col.find_one({"file_id": order['fid']})
                 if link_data:
-
-                    bot.send_message(
-                        order['user_id'],
-                        f"✅ Payment Successful!\n\n🍿 Your Content:\n{link_data['url']}",
-                        disable_web_page_preview=True
-                    )
-
+                    bot.send_message(order['user_id'], f"✅ Payment Successful!\n\n🍿 Your Content:\n{link_data['url']}", disable_web_page_preview=True)
                 else:
-
-                    bot.send_message(
-                        order['user_id'],
-                        "✅ Payment Successful! Access granted."
-                    )
-
+                    bot.send_message(order['user_id'], "✅ Payment Successful! Access granted.")
                 notify_admin_purchase(order, expiry, "Auto Webhook")
-
     except Exception as e:
-
         print("Webhook Error:", e)
-
     return "OK", 200
 
-
-# ---------------- USER HELPERS ---------------- #
-
 def is_prime(uid):
-
     user = users_col.find_one({"user_id": uid})
-
-    return user and user.get(
-        'expiry',
-        0
-    ) > datetime.now().timestamp()
-
+    return user and user.get('expiry', 0) > datetime.now().timestamp()
 
 def get_expiry_date(timestamp):
-
-    return datetime.fromtimestamp(timestamp).strftime(
-        '%d %b %Y, %I:%M %p'
-    )
-
-
-# ---------------- ADMIN PANEL (/admin) ---------------- #
+    return datetime.fromtimestamp(timestamp).strftime('%d %b %Y, %I:%M %p')
 
 def admin_home_markup():
     markup = InlineKeyboardMarkup(row_width=2)
@@ -247,70 +144,40 @@ def admin_home_markup():
     )
     return markup
 
-
 def admin_plans_markup():
     plans = get_plans()
     markup = InlineKeyboardMarkup(row_width=1)
     for p in plans:
-        markup.add(
-            InlineKeyboardButton(
-                f"{p['label']} ({p['days']} Days) — ₹{p['price']}",
-                callback_data=f"adm_plan_{p['id']}"
-            )
-        )
+        markup.add(InlineKeyboardButton(f"{p['label']} ({p['days']} Days) — ₹{p['price']}", callback_data=f"adm_plan_{p['id']}"))
     markup.add(
         InlineKeyboardButton("➕ Add New Plan", callback_data="adm_add_plan"),
         InlineKeyboardButton("🔄 Reset Default Plans", callback_data="adm_reset_plans")
     )
-    markup.add(
-        InlineKeyboardButton("🔙 Back", callback_data="adm_home")
-    )
+    markup.add(InlineKeyboardButton("🔙 Back", callback_data="adm_home"))
     return markup
 
-
-@bot.message_handler(
-    commands=['admin'],
-    func=lambda m: m.from_user.id == ADMIN_ID
-)
+@bot.message_handler(commands=['admin'], func=lambda m: m.from_user.id == ADMIN_ID)
 def admin_panel_cmd(message):
     set_admin_state(None)
-    bot.send_message(
-        message.chat.id,
-        "🛠️ *Admin Control Panel*\n\nYahan se aap Prime Plans (Days/₹) aur baaki sabhi settings control kar sakte ho:",
-        parse_mode="Markdown",
-        reply_markup=admin_home_markup()
-    )
+    bot.send_message(message.chat.id, "🛠️ Admin Control Panel\n\nYahan se aap Prime Plans (Days/₹) aur baaki sabhi settings control kar sakte ho:", reply_markup=admin_home_markup())
 
-
-@bot.message_handler(
-    commands=['cancel'],
-    func=lambda m: m.from_user.id == ADMIN_ID
-)
+@bot.message_handler(commands=['cancel'], func=lambda m: m.from_user.id == ADMIN_ID)
 def cancel_admin_state(message):
     set_admin_state(None)
     bot.reply_to(message, "❌ Current action cancel kar diya gaya. /admin se dubara open karein.")
 
-
-@bot.callback_query_handler(
-    func=lambda call: call.data.startswith('adm_') and call.from_user.id == ADMIN_ID
-)
+@bot.callback_query_handler(func=lambda call: call.data.startswith('adm_') and call.from_user.id == ADMIN_ID)
 def admin_callbacks(call):
     bot.answer_callback_query(call.id)
     data = call.data
     chat_id = call.message.chat.id
     msg_id = call.message.message_id
 
-    def update_msg(text, markup=None, parse_mode="Markdown"):
+    def update_msg(text, markup=None):
         try:
-            bot.edit_message_text(
-                text,
-                chat_id=chat_id,
-                message_id=msg_id,
-                reply_markup=markup,
-                parse_mode=parse_mode
-            )
+            bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id, reply_markup=markup)
         except Exception:
-            bot.send_message(chat_id, text, reply_markup=markup, parse_mode=parse_mode)
+            bot.send_message(chat_id, text, reply_markup=markup)
 
     if data == "adm_close":
         set_admin_state(None)
@@ -319,162 +186,86 @@ def admin_callbacks(call):
         except Exception:
             pass
         return
-
     if data == "adm_home":
         set_admin_state(None)
-        update_msg(
-            "🛠️ *Admin Control Panel*\n\nYahan se aap Prime Plans (Days/₹) aur baaki sabhi settings control kar sakte ho:",
-            admin_home_markup()
-        )
+        update_msg("🛠️ Admin Control Panel\n\nYahan se aap Prime Plans (Days/₹) aur baaki sabhi settings control kar sakte ho:", admin_home_markup())
         return
-
     if data == "adm_stats":
         total_users = users_col.count_documents({})
-        active_prime = users_col.count_documents({
-            "expiry": {"$gt": datetime.now().timestamp()}
-        })
+        active_prime = users_col.count_documents({"expiry": {"$gt": datetime.now().timestamp()}})
         total_links = links_col.count_documents({})
-        text = (
-            f"📊 *Bot Statistics*\n\n"
-            f"👤 Total Users: `{total_users}`\n"
-            f"👑 Active Prime: `{active_prime}`\n"
-            f"🔗 Total Links: `{total_links}`"
-        )
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("🔙 Back", callback_data="adm_home"))
-        update_msg(text, markup)
+        update_msg(f"📊 Bot Statistics\n\n👤 Total Users: {total_users}\n👑 Active Prime: {active_prime}\n🔗 Total Links: {total_links}", markup)
         return
-
     if data == "adm_plans":
         set_admin_state(None)
-        update_msg(
-            "💳 *Prime Plans Settings*\n\nEdit ya delete karne ke liye kisi plan par click karein, ya naya plan add karein:",
-            admin_plans_markup()
-        )
+        update_msg("💳 Prime Plans Settings\n\nEdit ya delete karne ke liye kisi plan par click karein, ya naya plan add karein:", admin_plans_markup())
         return
-
     if data == "adm_reset_plans":
         save_plans(DEFAULT_PLANS)
-        update_msg(
-            "✅ *Default Plans Reset Ho Gaye!*",
-            admin_plans_markup()
-        )
+        update_msg("✅ Default Plans Reset Ho Gaye!", admin_plans_markup())
         return
-
     if data == "adm_add_plan":
         set_admin_state({"action": "add_plan"})
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("🔙 Cancel", callback_data="adm_plans"))
-        update_msg(
-            "➕ *Add New Plan*\n\n"
-            "Format bhejo: `Days Price [Optional Name]`\n"
-            "Example 1: `15 149`\n"
-            "Example 2: `15 149 🔥 15 Days Offer`\n\n"
-            "Cancel karne ke liye /cancel likhein.",
-            markup
-        )
+        update_msg("➕ Add New Plan\n\nFormat bhejo: Days Price [Optional Name]\nExample 1: 15 149\nExample 2: 15 149 🔥 15 Days Offer\n\nCancel ke liye /cancel likhein.", markup)
         return
-
     if data.startswith("adm_plan_"):
         pid = data.replace("adm_plan_", "")
-        plans = get_plans()
-        plan = next((p for p in plans if p['id'] == pid), None)
+        plan = next((p for p in get_plans() if p['id'] == pid), None)
         if not plan:
             update_msg("❌ Plan nahi mila.", admin_plans_markup())
             return
-
         markup = InlineKeyboardMarkup(row_width=2)
         markup.add(
             InlineKeyboardButton("✏️ Edit Days & ₹", callback_data=f"adm_edit_plan_{pid}"),
             InlineKeyboardButton("🗑️ Delete Plan", callback_data=f"adm_del_plan_{pid}")
         )
         markup.add(InlineKeyboardButton("🔙 Back to Plans", callback_data="adm_plans"))
-
-        text = (
-            f"📋 *Plan Details*\n\n"
-            f"🏷️ Name: {plan['label']}\n"
-            f"📅 Days: `{plan['days']}`\n"
-            f"💵 Price: `₹{plan['price']}`"
-        )
-        update_msg(text, markup)
+        update_msg(f"📋 Plan Details\n\n🏷️ Name: {plan['label']}\n📅 Days: {plan['days']}\n💵 Price: ₹{plan['price']}", markup)
         return
-
     if data.startswith("adm_edit_plan_"):
         pid = data.replace("adm_edit_plan_", "")
         set_admin_state({"action": "edit_plan", "plan_id": pid})
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("🔙 Cancel", callback_data="adm_plans"))
-        update_msg(
-            "✏️ *Edit Plan (Days & ₹)*\n\n"
-            "Naya format bhejo: `Days Price [Optional Name]`\n"
-            "Example 1: `7 79`\n"
-            "Example 2: `30 199 👑 1 Month Offer`\n\n"
-            "Cancel karne ke liye /cancel likhein.",
-            markup
-        )
+        update_msg("✏️ Edit Plan (Days & ₹)\n\nNaya format bhejo: Days Price [Optional Name]\nExample 1: 7 79\nExample 2: 30 199 👑 1 Month Offer\n\nCancel ke liye /cancel likhein.", markup)
         return
-
     if data.startswith("adm_del_plan_"):
         pid = data.replace("adm_del_plan_", "")
         plans = get_plans()
         if len(plans) <= 1:
             bot.send_message(chat_id, "⚠️ Kam se kam 1 plan hona zaroori hai!")
             return
-        new_plans = [p for p in plans if p['id'] != pid]
-        save_plans(new_plans)
-        update_msg("🗑️ *Plan Delete Ho Gaya!*", admin_plans_markup())
+        save_plans([p for p in plans if p['id'] != pid])
+        update_msg("🗑️ Plan Delete Ho Gaya!", admin_plans_markup())
         return
-
     if data == "adm_approve":
         set_admin_state({"action": "approve"})
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("🔙 Cancel", callback_data="adm_home"))
-        update_msg(
-            "✅ *Manual Approve User*\n\n"
-            "Bhejo: `User_ID Days`\n"
-            "Example: `123456789 30`\n\n"
-            "Cancel ke liye /cancel likhein.",
-            markup
-        )
+        update_msg("✅ Manual Approve User\n\nBhejo: User_ID Days\nExample: 123456789 30\n\nCancel ke liye /cancel likhein.", markup)
         return
-
     if data == "adm_unapprove":
         set_admin_state({"action": "unapprove"})
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("🔙 Cancel", callback_data="adm_home"))
-        update_msg(
-            "❌ *Unapprove User*\n\n"
-            "User ka `User_ID` bhejo:\n"
-            "Example: `123456789`\n\n"
-            "Cancel ke liye /cancel likhein.",
-            markup
-        )
+        update_msg("❌ Unapprove User\n\nUser ka User_ID bhejo:\nExample: 123456789\n\nCancel ke liye /cancel likhein.", markup)
         return
-
     if data == "adm_short":
         set_admin_state({"action": "short"})
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("🔙 Cancel", callback_data="adm_home"))
-        update_msg(
-            "🔗 *Shorten Link*\n\n"
-            "Original link paste karein:\n\n"
-            "Cancel ke liye /cancel likhein.",
-            markup
-        )
+        update_msg("🔗 Shorten Link\n\nOriginal link paste karein:\n\nCancel ke liye /cancel likhein.", markup)
         return
-
     if data == "adm_broadcast":
         set_admin_state({"action": "broadcast"})
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("🔙 Cancel", callback_data="adm_home"))
-        update_msg(
-            "📢 *Broadcast Message*\n\n"
-            "Ab wo message (Text/Photo/Video) bhejo jo sabhi users ko bhejna hai:\n\n"
-            "Cancel ke liye /cancel likhein.",
-            markup
-        )
+        update_msg("📢 Broadcast Message\n\nAb wo message (Text/Photo/Video) bhejo jo sabhi users ko bhejna hai:\n\nCancel ke liye /cancel likhein.", markup)
         return
-
     if data == "adm_msgs":
         msgs = get_bot_messages()
         markup = InlineKeyboardMarkup(row_width=1)
@@ -484,248 +275,286 @@ def admin_callbacks(call):
             InlineKeyboardButton("🔄 Reset Default Messages", callback_data="adm_reset_msgs"),
             InlineKeyboardButton("🔙 Back", callback_data="adm_home")
         )
-        update_msg(
-            f"⚙️ *Bot Messages Settings*\n\n"
-            f"*Welcome Msg:*\n{msgs['welcome']}\n"
-            f"*Lock Msg:*\n{msgs['lock']}",
-            markup,
-            parse_mode="Markdown"
-        )
+        update_msg(f"⚙️ Bot Messages Settings\n\nWelcome Msg:\n{msgs['welcome']}\nLock Msg:\n{msgs['lock']}", markup)
         return
-
     if data == "adm_edit_welcome":
         set_admin_state({"action": "edit_welcome"})
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("🔙 Cancel", callback_data="adm_msgs"))
-        update_msg(
-            "✏️ Naya *Welcome Message* bhejo (jo `/start` par dikhega):",
-            markup
-        )
+        update_msg("✏️ Naya Welcome Message bhejo (jo /start par dikhega):", markup)
         return
-
     if data == "adm_edit_lock":
         set_admin_state({"action": "edit_lock"})
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("🔙 Cancel", callback_data="adm_msgs"))
-        update_msg(
-            "✏️ Naya *Lock/Membership Prompt Message* bhejo (jo plans ke upar dikhega):",
-            markup
-        )
+        update_msg("✏️ Naya Lock/Membership Prompt Message bhejo (jo plans ke upar dikhega):", markup)
         return
-
     if data == "adm_reset_msgs":
         settings_col.delete_one({"_id": "messages"})
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("🔙 Back", callback_data="adm_msgs"))
-        update_msg("✅ *Default Messages Reset Ho Gaye!*", markup)
+        update_msg("✅ Default Messages Reset Ho Gaye!", markup)
         return
 
-
-# ---------------- EXISTING ADMIN COMMANDS ---------------- #
-
-@bot.message_handler(
-    commands=['stats'],
-    func=lambda m: m.from_user.id == ADMIN_ID
-)
+@bot.message_handler(commands=['stats'], func=lambda m: m.from_user.id == ADMIN_ID)
 def stats_handler(message):
-
     total_users = users_col.count_documents({})
-
-    active_prime = users_col.count_documents({
-        "expiry": {
-            "$gt": datetime.now().timestamp()
-        }
-    })
-
+    active_prime = users_col.count_documents({"expiry": {"$gt": datetime.now().timestamp()}})
     total_links = links_col.count_documents({})
+    bot.reply_to(message, f"📊 Bot Statistics\n\n👤 Total Users: {total_users}\n👑 Active Prime: {active_prime}\n🔗 Total Links: {total_links}")
 
-    text = (
-        f"📊 Bot Statistics\n\n"
-        f"👤 Total Users: {total_users}\n"
-        f"👑 Active Prime: {active_prime}\n"
-        f"🔗 Total Links: {total_links}"
-    )
-
-    bot.reply_to(message, text)
-
-
-@bot.message_handler(
-    commands=['approve'],
-    func=lambda m: m.from_user.id == ADMIN_ID
-)
+@bot.message_handler(commands=['approve'], func=lambda m: m.from_user.id == ADMIN_ID)
 def manual_approve(message):
-
     try:
-
         args = message.text.split()
-
         if len(args) < 3:
-
-            return bot.reply_to(
-                message,
-                "❌ Format: /approve User_ID Days"
-            )
-
+            return bot.reply_to(message, "❌ Format: /approve User_ID Days")
         target_id = int(args[1])
-
         days = int(args[2])
-
-        expiry = int(
-            (
-                datetime.now() +
-                timedelta(days=days)
-            ).timestamp()
-        )
-
-        users_col.update_one(
-            {"user_id": target_id},
-            {"$set": {"expiry": expiry}},
-            upsert=True
-        )
-
-        bot.send_message(
-            target_id,
-            f"✅ Congratulations!\nAdmin has activated your Prime for {days} days."
-        )
-
-        bot.reply_to(
-            message,
-            f"✅ User {target_id} approved for {days} days."
-        )
-
+        expiry = int((datetime.now() + timedelta(days=days)).timestamp())
+        users_col.update_one({"user_id": target_id}, {"$set": {"expiry": expiry}}, upsert=True)
+        bot.send_message(target_id, f"✅ Congratulations!\nAdmin has activated your Prime for {days} days.")
+        bot.reply_to(message, f"✅ User {target_id} approved for {days} days.")
     except Exception as e:
+        bot.reply_to(message, f"⚠️ Error: {str(e)}")
 
-        bot.reply_to(
-            message,
-            f"⚠️ Error: {str(e)}"
-        )
-
-
-@bot.message_handler(
-    commands=['unapprove', 'deactivate'],
-    func=lambda m: m.from_user.id == ADMIN_ID
-)
+@bot.message_handler(commands=['unapprove', 'deactivate'], func=lambda m: m.from_user.id == ADMIN_ID)
 def deapprove_user(message):
-
     try:
-
-        target_id = None
-
-        if message.reply_to_message:
-
-            target_id = message.reply_to_message.from_user.id
-
-        else:
-
-            args = message.text.split()
-
-            if len(args) > 1:
-
-                target_id = int(args[1])
-
+        target_id = message.reply_to_message.from_user.id if message.reply_to_message else (int(message.text.split()[1]) if len(message.text.split()) > 1 else None)
         if target_id:
-
-            users_col.update_one(
-                {"user_id": target_id},
-                {"$set": {"expiry": 0}}
-            )
-
-            bot.send_message(
-                target_id,
-                "❌ Your Prime membership has been revoked by Admin."
-            )
-
-            bot.reply_to(
-                message,
-                f"✅ User {target_id} ko Deapprove kar diya gaya hai."
-            )
-
+            users_col.update_one({"user_id": target_id}, {"$set": {"expiry": 0}})
+            bot.send_message(target_id, "❌ Your Prime membership has been revoked by Admin.")
+            bot.reply_to(message, f"✅ User {target_id} ko Deapprove kar diya gaya hai.")
         else:
-
-            bot.reply_to(
-                message,
-                "❌ Use: /unapprove 12345"
-            )
-
+            bot.reply_to(message, "❌ Use: /unapprove 12345")
     except Exception as e:
+        bot.reply_to(message, f"⚠️ Error: {str(e)}")
 
-        bot.reply_to(
-            message,
-            f"⚠️ Error: {str(e)}"
-        )
-
-
-@bot.message_handler(
-    commands=['broadcast'],
-    func=lambda m: m.from_user.id == ADMIN_ID
-)
+@bot.message_handler(commands=['broadcast'], func=lambda m: m.from_user.id == ADMIN_ID)
 def broadcast_msg(message):
-
-    msg = bot.send_message(
-        ADMIN_ID,
-        "📢 Send the message you want to broadcast to ALL users:"
-    )
-
-    bot.register_next_step_handler(
-        msg,
-        start_broadcasting
-    )
-
+    msg = bot.send_message(ADMIN_ID, "📢 Send the message you want to broadcast to ALL users:")
+    bot.register_next_step_handler(msg, start_broadcasting)
 
 def start_broadcasting(message):
-
     count = 0
-
     for user in users_col.find({}):
-
         try:
-
-            bot.copy_message(
-                user['user_id'],
-                ADMIN_ID,
-                message.message_id
-            )
-
+            bot.copy_message(user['user_id'], ADMIN_ID, message.message_id)
             count += 1
-
             time.sleep(0.1)
-
         except:
-
             pass
+    bot.send_message(ADMIN_ID, f"✅ Broadcast sent to {count} users.")
 
-    bot.send_message(
-        ADMIN_ID,
-        f"✅ Broadcast sent to {count} users."
-    )
-
-
-@bot.message_handler(
-    commands=['short'],
-    func=lambda m: m.from_user.id == ADMIN_ID
-)
+@bot.message_handler(commands=['short'], func=lambda m: m.from_user.id == ADMIN_ID)
 def short_link(message):
-
-    msg = bot.reply_to(
-        message,
-        "🔗 Paste the original link to shorten:"
-    )
-
-    bot.register_next_step_handler(
-        msg,
-        save_link
-    )
-
+    msg = bot.reply_to(message, "🔗 Paste the original link to shorten:")
+    bot.register_next_step_handler(msg, save_link)
 
 def save_link(message):
-
     file_id = str(uuid.uuid4())[:8].lower()
+    links_col.insert_one({"file_id": file_id, "url": message.text})
+    @bot.message_handler(commands=['start'])
+def handle_start(message):
+    uid = message.from_user.id
+    users_col.update_one({"user_id": uid}, {"$setOnInsert": {"joined": datetime.now()}}, upsert=True)
+    match = re.search(r'(?:vid_)?([a-zA-Z0-9]{8})', message.text)
+    msgs = get_bot_messages()
 
-    links_col.insert_one({
-        "file_id": file_id,
-        "url": message.text
-    })
+    if match:
+        fid = match.group(1)
+        if is_prime(uid):
+            link_data = links_col.find_one({"file_id": fid})
+            if link_data:
+                bot.send_message(uid, f"🍿 Your Content is Ready:\n\n{link_data['url']}", disable_web_page_preview=True)
+            else:
+                bot.send_message(uid, "❌ Link expired or removed.")
+        else:
+            plans = get_plans()
+            markup = InlineKeyboardMarkup(row_width=2)
+            buttons = [InlineKeyboardButton(f"{p['label']} ₹{p['price']}", callback_data=f"pay_{fid}_{int(p['days']) * 1440}_{p['price']}") for p in plans]
+            markup.add(*buttons)
+            bot.send_message(uid, msgs["lock"], reply_markup=markup)
+    else:
+        text = msgs["welcome"]
+        if not text.endswith("\n"):
+            text += "\n\n"
+        if is_prime(uid):
+            u = users_col.find_one({"user_id": uid})
+            text += f"👑 Status: Prime User\n📅 Expiry: {get_expiry_date(u['expiry'])}"
+        else:
+            text += "👑 Status: Free User\nJoin Prime to access premium links."
+        bot.send_message(uid, text)
 
-    bot.send_message(
-        ADMIN_ID,
-        f"✅ Link Created!\n\nURL: https://t.me/{bot.get
+@bot.message_handler(content_types=['text', 'photo', 'video', 'document', 'audio', 'voice', 'sticker', 'animation'], func=lambda m: m.from_user.id == ADMIN_ID and get_admin_state() is not None)
+def handle_admin_input(message):
+    state = get_admin_state()
+    if not state:
+        return
+    action = state.get("action")
+
+    if action == "broadcast":
+        set_admin_state(None)
+        start_broadcasting(message)
+        return
+    if not message.text:
+        bot.reply_to(message, "❌ Please text bhejein ya /cancel karein.")
+        return
+    if message.text.startswith('/'):
+        bot.reply_to(message, "⚠️ Pehle current action complete karein ya /cancel bhejein.")
+        return
+
+    text = message.text.strip()
+
+    if action in ("add_plan", "edit_plan"):
+        parts = text.split(maxsplit=2)
+        if len(parts) < 2:
+            bot.reply_to(message, "❌ Galat format! Aise bhejo: Days Price (e.g. 15 149)")
+            return
+        try:
+            days = int(parts[0])
+            price = int(parts[1])
+            if days <= 0 or price <= 0:
+                raise ValueError()
+        except Exception:
+            bot.reply_to(message, "❌ Days aur Price valid number hone chahiye (e.g. 7 99).")
+            return
+        label = parts[2].strip() if len(parts) > 2 else f"⭐ {days} Days"
+        plans = get_plans()
+        if action == "add_plan":
+            plans.append({"id": str(uuid.uuid4())[:6], "label": label, "days": days, "price": price})
+            save_plans(plans)
+            set_admin_state(None)
+            bot.send_message(ADMIN_ID, f"✅ Naya Plan Add Ho Gaya!\n\n🏷️ {label}\n📅 {days} Days\n💵 ₹{price}", reply_markup=admin_plans_markup())
+        else:
+            pid = state.get("plan_id")
+            for p in plans:
+                if p['id'] == pid:
+                    p['days'] = days
+                    p['price'] = price
+                    p['label'] = label
+                    break
+            save_plans(plans)
+            set_admin_state(None)
+            bot.send_message(ADMIN_ID, "✅ Plan Update Ho Gaya!", reply_markup=admin_plans_markup())
+        return
+
+    if action == "approve":
+        parts = text.split()
+        if len(parts) < 2:
+            bot.reply_to(message, "❌ Format: User_ID Days (e.g. 123456789 30)")
+            return
+        try:
+            target_id, days = int(parts[0]), int(parts[1])
+            expiry = int((datetime.now() + timedelta(days=days)).timestamp())
+            users_col.update_one({"user_id": target_id}, {"$set": {"expiry": expiry}}, upsert=True)
+            set_admin_state(None)
+            try:
+                bot.send_message(target_id, f"✅ Congratulations!\nAdmin has activated your Prime for {days} days.")
+            except Exception:
+                pass
+            bot.send_message(ADMIN_ID, f"✅ User {target_id} approved for {days} days.", reply_markup=admin_home_markup())
+        except Exception as e:
+            bot.reply_to(message, f"⚠️ Error: {str(e)}")
+        return
+
+    if action == "unapprove":
+        try:
+            target_id = int(text)
+            users_col.update_one({"user_id": target_id}, {"$set": {"expiry": 0}})
+            set_admin_state(None)
+            try:
+                bot.send_message(target_id, "❌ Your Prime membership has been revoked by Admin.")
+            except Exception:
+                pass
+            bot.send_message(ADMIN_ID, f"✅ User {target_id} ko Deapprove kar diya gaya hai.", reply_markup=admin_home_markup())
+        except Exception as e:
+            bot.reply_to(message, f"⚠️ Error: {str(e)}")
+        return
+
+    if action == "short":
+        set_admin_state(None)
+        save_link(message)
+        return
+
+    if action == "edit_welcome":
+        settings_col.update_one({"_id": "messages"}, {"$set": {"welcome": message.text}}, upsert=True)
+        set_admin_state(None)
+        bot.send_message(ADMIN_ID, "✅ Welcome message update ho gaya!", reply_markup=admin_home_markup())
+        return
+
+    if action == "edit_lock":
+        settings_col.update_one({"_id": "messages"}, {"$set": {"lock": message.text}}, upsert=True)
+        set_admin_state(None)
+        bot.send_message(ADMIN_ID, "✅ Lock message update ho gaya!", reply_markup=admin_home_markup())
+        return
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('pay_'))
+def create_razorpay_link(call):
+    bot.answer_callback_query(call.id)
+    try:
+        _, fid, mins, price = call.data.split('_')
+        uid = call.from_user.id
+        payment_link = razorpay_client.payment_link.create({
+            "amount": int(price) * 100,
+            "currency": "INR",
+            "accept_partial": False,
+            "description": f"Prime Membership ₹{price}",
+            "customer": {"name": call.from_user.first_name or "Telegram User"},
+            "notify": {"sms": False, "email": False},
+            "reminder_enable": True,
+            "notes": {"user_id": str(uid), "fid": fid, "mins": mins, "price": price}
+        })
+        orders_col.insert_one({
+            "order_id": payment_link['id'],
+            "user_id": uid,
+            "user_name": call.from_user.first_name or "User",
+            "username": call.from_user.username,
+            "fid": fid,
+            "mins": mins,
+            "price": price,
+            "created_at": datetime.now()
+        })
+        pay_url = payment_link['short_url']
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("💳 Pay Now", url=pay_url))
+        markup.add(InlineKeyboardButton("✅ Check Payment", callback_data=f"check_{payment_link['id']}"))
+        bot.send_message(call.message.chat.id, f"💰 Plan Amount: ₹{price}\n\nClick below to pay:\n{pay_url}\n\nPayment ke baad ✅ Check Payment dabao.", reply_markup=markup, disable_web_page_preview=True)
+    except Exception as e:
+        bot.send_message(call.message.chat.id, f"⚠️ Error: {str(e)}")
+        bot.send_message(ADMIN_ID, f"Payment Error: {str(e)}")
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('check_'))
+def check_payment(call):
+    bot.answer_callback_query(call.id)
+    order_id = call.data.replace('check_', '')
+    order = orders_col.find_one({"order_id": order_id})
+    if not order:
+        bot.send_message(call.message.chat.id, "❌ Order not found.")
+        return
+    try:
+        payment_link = razorpay_client.payment_link.fetch(order_id)
+        if payment_link.get('status') == 'paid':
+            order = orders_col.find_one_and_delete({"order_id": order_id})
+            if not order:
+                return
+            expiry = int((datetime.now() + timedelta(minutes=int(order['mins']))).timestamp())
+            users_col.update_one({"user_id": order['user_id']}, {"$set": {"expiry": expiry}}, upsert=True)
+            link_data = links_col.find_one({"file_id": order['fid']})
+            if link_data:
+                bot.send_message(call.message.chat.id, f"✅ Payment Successful!\n\n🍿 Your Content:\n{link_data['url']}", disable_web_page_preview=True)
+            else:
+                bot.send_message(call.message.chat.id, "✅ Payment Successful! Access granted.")
+            notify_admin_purchase(order, expiry, "Check Payment Button")
+            return
+        bot.send_message(call.message.chat.id, "⏳ Payment pending.\nComplete payment first.")
+    except Exception as e:
+        bot.send_message(call.message.chat.id, f"⚠️ Error: {str(e)}")
+
+if __name__ == '__main__':
+    bot.remove_webhook()
+    time.sleep(1)
+    bot.set_webhook(url=f"{WEBHOOK_URL}/{BOT_TOKEN}")
+    app.run(host='0.0.0.0', port=int(os.environ.get("PORT", 5000)))
+    bot.send_message(ADMIN_ID, f"✅ Link Created!\n\nURL: https://t.me/{bot.get_me().username}?start=vid_{file_id}")
