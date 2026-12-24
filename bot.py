@@ -21,14 +21,16 @@ users_col = db['users']
 links_col = db['short_links']
 orders_col = db['razorpay_orders']
 settings_col = db['settings']
+pending_col = db['pending_payments']
+user_states_col = db['user_states']
 
 razorpay_client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
 
 DEFAULT_PLANS = [
-    {"id": "p1", "label": "⚡ 2 Days", "days": 2, "price": 50},
-    {"id": "p2", "label": "🔥 7 Days", "days": 7, "price": 99},
-    {"id": "p3", "label": "👑 1 Month", "days": 30, "price": 249},
-    {"id": "p4", "label": "💎 3 Months", "days": 90, "price": 649}
+    {"id": "p1", "label": "⚡ 2 Days", "days": 2, "price": 50, "usdt": 1},
+    {"id": "p2", "label": "🔥 7 Days", "days": 7, "price": 99, "usdt": 1.5},
+    {"id": "p3", "label": "👑 1 Month", "days": 30, "price": 249, "usdt": 3},
+    {"id": "p4", "label": "💎 3 Months", "days": 90, "price": 649, "usdt": 8}
 ]
 DEFAULT_LOCK_MSG = "🔒 Membership Required!\n\n✨ Upgrade to Prime and unlock premium content instantly.\n\n💳 Select your plan below:"
 DEFAULT_WELCOME_MSG = "👋 Welcome to the Movie Bot!\n\n"
@@ -51,6 +53,28 @@ def get_bot_messages():
         return {"welcome": DEFAULT_WELCOME_MSG, "lock": DEFAULT_LOCK_MSG}
     return {"welcome": doc.get("welcome", DEFAULT_WELCOME_MSG), "lock": doc.get("lock", DEFAULT_LOCK_MSG)}
 
+def get_manual_pay_settings():
+    doc = settings_col.find_one({"_id": "manual_pay"})
+    if not doc:
+        return {"binance": None, "paypal": None, "usd_rate": 85.0}
+    return {
+        "binance": doc.get("binance"),
+        "paypal": doc.get("paypal"),
+        "usd_rate": float(doc.get("usd_rate", 85.0))
+    }
+
+def inr_to_usd(inr_amount):
+    rate = get_manual_pay_settings()["usd_rate"]
+    return max(round(float(inr_amount) / rate, 2), 0.10)
+
+def format_usdt(val):
+    return f"{round(float(val), 2):g}"
+
+def get_plan_usdt(plan):
+    if plan.get("usdt") is not None:
+        return format_usdt(plan["usdt"])
+    return format_usdt(inr_to_usd(plan["price"]))
+
 def set_admin_state(state_data):
     if state_data is None:
         settings_col.delete_one({"_id": "admin_state"})
@@ -59,6 +83,16 @@ def set_admin_state(state_data):
 
 def get_admin_state():
     doc = settings_col.find_one({"_id": "admin_state"})
+    return doc.get("state") if doc else None
+
+def set_user_state(uid, state_data):
+    if state_data is None:
+        user_states_col.delete_one({"user_id": uid})
+    else:
+        user_states_col.update_one({"user_id": uid}, {"$set": {"state": state_data}}, upsert=True)
+
+def get_user_state(uid):
+    doc = user_states_col.find_one({"user_id": uid})
     return doc.get("state") if doc else None
 
 def format_days_from_mins(mins):
@@ -130,8 +164,8 @@ def razorpay_webhook():
 def admin_home_markup():
     markup = InlineKeyboardMarkup(row_width=2)
     markup.add(
-        InlineKeyboardButton("💳 Plans (Days & ₹)", callback_data="adm_plans"),
-        InlineKeyboardButton("📊 Bot Stats", callback_data="adm_stats")
+        InlineKeyboardButton("💳 Plans (Days, ₹ & USDT)", callback_data="adm_plans"),
+        InlineKeyboardButton("🪙 Binance & PayPal", callback_data="adm_mpay")
     )
     markup.add(
         InlineKeyboardButton("✅ Approve User", callback_data="adm_approve"),
@@ -142,16 +176,17 @@ def admin_home_markup():
         InlineKeyboardButton("📢 Broadcast", callback_data="adm_broadcast")
     )
     markup.add(
-        InlineKeyboardButton("⚙️ Bot Messages", callback_data="adm_msgs"),
-        InlineKeyboardButton("❌ Close", callback_data="adm_close")
+        InlineKeyboardButton("📊 Bot Stats", callback_data="adm_stats"),
+        InlineKeyboardButton("⚙️ Bot Messages", callback_data="adm_msgs")
     )
+    markup.add(InlineKeyboardButton("❌ Close", callback_data="adm_close"))
     return markup
 
 def admin_plans_markup():
     plans = get_plans()
     markup = InlineKeyboardMarkup(row_width=1)
     for p in plans:
-        markup.add(InlineKeyboardButton(f"{p['label']} ({p['days']} Days) — ₹{p['price']}", callback_data=f"adm_plan_{p['id']}"))
+        markup.add(InlineKeyboardButton(f"{p['label']} ({p['days']}d) — ₹{p['price']} | ${get_plan_usdt(p)}", callback_data=f"adm_plan_{p['id']}"))
     markup.add(
         InlineKeyboardButton("➕ Add New Plan", callback_data="adm_add_plan"),
         InlineKeyboardButton("🔄 Reset Default Plans", callback_data="adm_reset_plans")
@@ -162,12 +197,16 @@ def admin_plans_markup():
 @bot.message_handler(commands=['admin'], func=lambda m: m.from_user.id == ADMIN_ID)
 def admin_panel_cmd(message):
     set_admin_state(None)
-    bot.send_message(message.chat.id, "🛠️ Admin Control Panel\n\nYahan se aap Prime Plans (Days/₹) aur baaki sabhi settings control kar sakte ho:", reply_markup=admin_home_markup())
+    set_user_state(ADMIN_ID, None)
+    bot.send_message(message.chat.id, "🛠️ Admin Control Panel\n\nYahan se aap Plans (Days, ₹, USDT), Binance/PayPal aur baaki sabhi settings control kar sakte ho:", reply_markup=admin_home_markup())
 
-@bot.message_handler(commands=['cancel'], func=lambda m: m.from_user.id == ADMIN_ID)
-def cancel_admin_state(message):
-    set_admin_state(None)
-    bot.reply_to(message, "❌ Current action cancel kar diya gaya. /admin se dubara open karein.")
+@bot.message_handler(commands=['cancel'])
+def cancel_cmd(message):
+    uid = message.from_user.id
+    if uid == ADMIN_ID:
+        set_admin_state(None)
+    set_user_state(uid, None)
+    bot.reply_to(message, "❌ Action cancel kar diya gaya.")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('adm_') and call.from_user.id == ADMIN_ID)
 def admin_callbacks(call):
@@ -192,7 +231,55 @@ def admin_callbacks(call):
         return
     if data == "adm_home":
         set_admin_state(None)
-        update_msg("🛠️ Admin Control Panel\n\nYahan se aap Prime Plans (Days/₹) aur baaki sabhi settings control kar sakte ho:", admin_home_markup())
+        update_msg("🛠️ Admin Control Panel\n\nYahan se aap Plans (Days, ₹, USDT), Binance/PayPal aur baaki sabhi settings control kar sakte ho:", admin_home_markup())
+        return
+    if data == "adm_mpay":
+        set_admin_state(None)
+        mp = get_manual_pay_settings()
+        b_status = mp['binance'] if mp['binance'] else "❌ Not Set"
+        p_status = mp['paypal'] if mp['paypal'] else "❌ Not Set"
+        markup = InlineKeyboardMarkup(row_width=2)
+        markup.add(
+            InlineKeyboardButton("🟡 Set Binance", callback_data="adm_set_binance"),
+            InlineKeyboardButton("🅿️ Set PayPal", callback_data="adm_set_paypal")
+        )
+        markup.add(
+            InlineKeyboardButton("🗑️ Remove Binance", callback_data="adm_del_binance"),
+            InlineKeyboardButton("🗑️ Remove PayPal", callback_data="adm_del_paypal")
+        )
+        markup.add(InlineKeyboardButton("💱 Set Auto USD Rate (₹ per $1)", callback_data="adm_set_crate"))
+        markup.add(InlineKeyboardButton("🔙 Back", callback_data="adm_home"))
+        update_msg(f"🪙 Binance & PayPal Settings\n\n💱 Default USD Rate: ₹{mp['usd_rate']} = $1\n\n🟡 Binance Details:\n{b_status}\n\n🅿️ PayPal Details:\n{p_status}", markup)
+        return
+    if data == "adm_set_binance":
+        set_admin_state({"action": "set_binance"})
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("🔙 Cancel", callback_data="adm_mpay"))
+        update_msg("🟡 Apni Binance payment details bhejo (Binance Pay ID ya USDT TRC20/BEP20 Address):\n\nExample:\nBinance Pay ID: 123456789\nUSDT (TRC20): TAbc...\n\nCancel ke liye /cancel likhein.", markup)
+        return
+    if data == "adm_set_paypal":
+        set_admin_state({"action": "set_paypal"})
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("🔙 Cancel", callback_data="adm_mpay"))
+        update_msg("🅿️ Apni PayPal payment details bhejo (PayPal.me link ya PayPal Email):\n\nExample:\nhttps://paypal.me/yourname\nEmail: name@gmail.com\n\nCancel ke liye /cancel likhein.", markup)
+        return
+    if data == "adm_del_binance":
+        settings_col.update_one({"_id": "manual_pay"}, {"$unset": {"binance": ""}}, upsert=True)
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("🔙 Back", callback_data="adm_mpay"))
+        update_msg("🗑️ Binance details hata di gayi!", markup)
+        return
+    if data == "adm_del_paypal":
+        settings_col.update_one({"_id": "manual_pay"}, {"$unset": {"paypal": ""}}, upsert=True)
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("🔙 Back", callback_data="adm_mpay"))
+        update_msg("🗑️ PayPal details hata di gayi!", markup)
+        return
+    if data == "adm_set_crate":
+        set_admin_state({"action": "set_crate"})
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("🔙 Cancel", callback_data="adm_mpay"))
+        update_msg(f"💱 Naya USD Rate bhejo (abhi ₹{get_manual_pay_settings()['usd_rate']} = $1 hai):\nExample: 85 ya 88\n\nCancel ke liye /cancel likhein.", markup)
         return
     if data == "adm_stats":
         total_users = users_col.count_documents({})
@@ -204,7 +291,7 @@ def admin_callbacks(call):
         return
     if data == "adm_plans":
         set_admin_state(None)
-        update_msg("💳 Prime Plans Settings\n\nEdit ya delete karne ke liye kisi plan par click karein, ya naya plan add karein:", admin_plans_markup())
+        update_msg("💳 Prime Plans Settings (Days, ₹ & USDT)\n\nEdit ya delete karne ke liye kisi plan par click karein, ya naya plan add karein:", admin_plans_markup())
         return
     if data == "adm_reset_plans":
         save_plans(DEFAULT_PLANS)
@@ -214,7 +301,7 @@ def admin_callbacks(call):
         set_admin_state({"action": "add_plan"})
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("🔙 Cancel", callback_data="adm_plans"))
-        update_msg("➕ Add New Plan\n\nFormat bhejo: Days Price [Optional Name]\nExample 1: 15 149\nExample 2: 15 149 🔥 15 Days Offer\n\nCancel ke liye /cancel likhein.", markup)
+        update_msg("➕ Add New Plan\n\nFormat bhejo: Days ₹Price USDT [Optional Name]\nExample 1: 15 149 2\nExample 2: 30 249 3.5 👑 1 Month VIP\n\nCancel ke liye /cancel likhein.", markup)
         return
     if data.startswith("adm_plan_"):
         pid = data.replace("adm_plan_", "")
@@ -224,11 +311,14 @@ def admin_callbacks(call):
             return
         markup = InlineKeyboardMarkup(row_width=2)
         markup.add(
-            InlineKeyboardButton("✏️ Edit Days & ₹", callback_data=f"adm_edit_plan_{pid}"),
-            InlineKeyboardButton("🗑️ Delete Plan", callback_data=f"adm_del_plan_{pid}")
+            InlineKeyboardButton("✏️ Edit Days, ₹ & USDT", callback_data=f"adm_edit_plan_{pid}"),
+            InlineKeyboardButton("🪙 Change Only USDT", callback_data=f"adm_edit_usdt_{pid}")
         )
-        markup.add(InlineKeyboardButton("🔙 Back to Plans", callback_data="adm_plans"))
-        update_msg(f"📋 Plan Details\n\n🏷️ Name: {plan['label']}\n📅 Days: {plan['days']}\n💵 Price: ₹{plan['price']}", markup)
+        markup.add(
+            InlineKeyboardButton("🗑️ Delete Plan", callback_data=f"adm_del_plan_{pid}"),
+            InlineKeyboardButton("🔙 Back to Plans", callback_data="adm_plans")
+        )
+        update_msg(f"📋 Plan Details\n\n🏷️ Name: {plan['label']}\n📅 Days: {plan['days']}\n💵 Price (INR): ₹{plan['price']}\n🪙 Price (USDT): ${get_plan_usdt(plan)}", markup)
         return
     if data.startswith("adm_edit_plan_"):
         pid = data.replace("adm_edit_plan_", "")
@@ -239,7 +329,18 @@ def admin_callbacks(call):
         set_admin_state({"action": "edit_plan", "plan_id": pid})
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("🔙 Cancel", callback_data="adm_plans"))
-        update_msg(f"✏️ Edit Plan ({plan['label']})\n\nNaya format bhejo: Days Price [Optional Name]\nExample 1: 7 79\nExample 2: 30 199 👑 1 Month Offer\n\nCancel ke liye /cancel likhein.", markup)
+        update_msg(f"✏️ Edit Plan ({plan['label']})\n\nNaya format bhejo: Days ₹Price USDT [Optional Name]\nExample 1: 7 99 1.5\nExample 2: 30 199 2.5 👑 1 Month Offer\n\nCancel ke liye /cancel likhein.", markup)
+        return
+    if data.startswith("adm_edit_usdt_"):
+        pid = data.replace("adm_edit_usdt_", "")
+        plan = next((p for p in get_plans() if p['id'] == pid), None)
+        if not plan:
+            update_msg("❌ Plan nahi mila.", admin_plans_markup())
+            return
+        set_admin_state({"action": "edit_usdt", "plan_id": pid})
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("🔙 Cancel", callback_data=f"adm_plan_{pid}"))
+        update_msg(f"🪙 Change USDT Price ({plan['label']} — {plan['days']} Days)\n\nAbhi: ${get_plan_usdt(plan)}\nNaya USDT ($) amount bhejo (Example: 2 ya 1.5):\n\nCancel ke liye /cancel likhein.", markup)
         return
     if data.startswith("adm_del_plan_"):
         pid = data.replace("adm_del_plan_", "")
@@ -319,63 +420,16 @@ def manual_approve(message):
         args = message.text.split()
         if len(args) < 3:
             return bot.reply_to(message, "❌ Format: /approve User_ID Days")
-        target_id = int(args[1])
-        days = int(args[2])
+        target_id, days = int(args[1]), int(args[2])
         expiry = int((datetime.now() + timedelta(days=days)).timestamp())
-        users_col.update_one({"user_id": target_id}, {"$set": {"expiry": expiry}}, upsert=True)
-        bot.send_message(target_id, f"✅ Congratulations!\nAdmin has activated your Prime for {days} days.")
-        bot.reply_to(message, f"✅ User {target_id} approved for {days} days.")
-    except Exception as e:
-        bot.reply_to(message, f"⚠️ Error: {str(e)}")
-
-@bot.message_handler(commands=['unapprove', 'deactivate'], func=lambda m: m.from_user.id == ADMIN_ID)
-def deapprove_user(message):
-    set_admin_state(None)
-    try:
-        target_id = message.reply_to_message.from_user.id if message.reply_to_message else (int(message.text.split()[1]) if len(message.text.split()) > 1 else None)
-        if target_id:
-            users_col.update_one({"user_id": target_id}, {"$set": {"expiry": 0}})
-            bot.send_message(target_id, "❌ Your Prime membership has been revoked by Admin.")
-            bot.reply_to(message, f"✅ User {target_id} ko Deapprove kar diya gaya hai.")
-        else:
-            bot.reply_to(message, "❌ Use: /unapprove 12345")
-    except Exception as e:
-        bot.reply_to(message, f"⚠️ Error: {str(e)}")
-
-@bot.message_handler(commands=['broadcast'], func=lambda m: m.from_user.id == ADMIN_ID)
-def broadcast_msg(message):
-    set_admin_state(None)
-    msg = bot.send_message(ADMIN_ID, "📢 Send the message you want to broadcast to ALL users:")
-    bot.register_next_step_handler(msg, start_broadcasting)
-
-def start_broadcasting(message):
-    count = 0
-    for user in users_col.find({}):
-        try:
-            bot.copy_message(user['user_id'], ADMIN_ID, message.message_id)
-            count += 1
-            time.sleep(0.1)
-        except:
-            pass
-    bot.send_message(ADMIN_ID, f"✅ Broadcast sent to {count} users.")
-
-@bot.message_handler(commands=['short'], func=lambda m: m.from_user.id == ADMIN_ID)
-def short_link(message):
-    set_admin_state(None)
-    msg = bot.reply_to(message, "🔗 Paste the original link to shorten:")
-    bot.register_next_step_handler(msg, save_link)
-
-def save_link(message):
-    file_id = str(uuid.uuid4())[:8].lower()
-    links_col.insert_one({"file_id": file_id, "url": message.text})
-    bot.send_message(ADMIN_ID, f"✅ Link Created!\n\nURL: https://t.me/{bot.get_me().username}?start=vid_{file_id}")
-# === PART 1 END ===
-# === PART 2 START ===
+        users_col
+        # === PART 2 START ===
 @bot.message_handler(commands=['start'])
 def handle_start(message):
     uid = message.from_user.id
     if uid == ADMIN_ID:
         set_admin_state(None)
+    set_user_state(uid, None)
     users_col.update_one({"user_id": uid}, {"$setOnInsert": {"joined": datetime.now()}}, upsert=True)
     match = re.search(r'(?:vid_)?([a-zA-Z0-9]{8})', message.text)
     msgs = get_bot_messages()
@@ -391,7 +445,12 @@ def handle_start(message):
         else:
             plans = get_plans()
             markup = InlineKeyboardMarkup(row_width=2)
-            buttons = [InlineKeyboardButton(f"{p['label']} ₹{p['price']}", callback_data=f"pay_{fid}_{int(p['days']) * 1440}_{p['price']}") for p in plans]
+            buttons = [
+                InlineKeyboardButton(
+                    f"{p['label']} ₹{p['price']} | ${get_plan_usdt(p)}",
+                    callback_data=f"plan_{fid}_{int(p['days']) * 1440}_{p['price']}_{get_plan_usdt(p)}"
+                ) for p in plans
+            ]
             markup.add(*buttons)
             bot.send_message(uid, msgs["lock"], reply_markup=markup)
     else:
@@ -425,37 +484,89 @@ def handle_admin_input(message):
 
     text = message.text.strip()
 
+    if action == "set_binance":
+        settings_col.update_one({"_id": "manual_pay"}, {"$set": {"binance": message.text}}, upsert=True)
+        set_admin_state(None)
+        bot.send_message(ADMIN_ID, "✅ Binance details save ho gayi!", reply_markup=admin_home_markup())
+        return
+
+    if action == "set_paypal":
+        settings_col.update_one({"_id": "manual_pay"}, {"$set": {"paypal": message.text}}, upsert=True)
+        set_admin_state(None)
+        bot.send_message(ADMIN_ID, "✅ PayPal details save ho gayi!", reply_markup=admin_home_markup())
+        return
+
+    if action == "set_crate":
+        try:
+            rate = float(text)
+            if rate <= 0:
+                raise ValueError()
+            settings_col.update_one({"_id": "manual_pay"}, {"$set": {"usd_rate": rate}}, upsert=True)
+            set_admin_state(None)
+            bot.send_message(ADMIN_ID, f"✅ USD Rate Update Ho Gaya: ₹{rate} = $1", reply_markup=admin_home_markup())
+        except Exception:
+            bot.reply_to(message, "❌ Valid number bhejo (e.g. 85).")
+        return
+
+    if action == "edit_usdt":
+        try:
+            usdt_val = round(float(text), 2)
+            if usdt_val <= 0:
+                raise ValueError()
+            pid = state.get("plan_id")
+            plans = get_plans()
+            for p in plans:
+                if p['id'] == pid:
+                    p['usdt'] = usdt_val
+                    break
+            save_plans(plans)
+            set_admin_state(None)
+            bot.send_message(ADMIN_ID, f"✅ Plan ka USDT Price update hokar ${format_usdt(usdt_val)} ho gaya!", reply_markup=admin_plans_markup())
+        except Exception:
+            bot.reply_to(message, "❌ Valid USDT number bhejo (e.g. 2 ya 1.5).")
+        return
+
     if action in ("add_plan", "edit_plan"):
-        parts = text.split(maxsplit=2)
+        parts = text.split(maxsplit=3)
         if len(parts) < 2:
-            bot.reply_to(message, "❌ Galat format! Aise bhejo: Days Price (e.g. 15 149)")
+            bot.reply_to(message, "❌ Galat format! Aise bhejo: Days ₹Price USDT (e.g. 7 99 1.5)")
             return
         try:
-            days = int(parts[0])
-            price = int(parts[1])
+            days, price = int(parts[0]), int(parts[1])
             if days <= 0 or price <= 0:
                 raise ValueError()
         except Exception:
-            bot.reply_to(message, "❌ Days aur Price valid number hone chahiye (e.g. 7 99).")
+            bot.reply_to(message, "❌ Days aur Price valid number hone chahiye (e.g. 7 99 1.5).")
             return
-        label = parts[2].strip() if len(parts) > 2 else f"⭐ {days} Days"
+
+        usdt_val = inr_to_usd(price)
+        label = f"⭐ {days} Days"
+        if len(parts) >= 3:
+            try:
+                parsed_usdt = round(float(parts[2]), 2)
+                if parsed_usdt <= 0:
+                    raise ValueError()
+                usdt_val = parsed_usdt
+                if len(parts) > 3:
+                    label = parts[3].strip()
+            except Exception:
+                label = " ".join(parts[2:]).strip()
+
         plans = get_plans()
         if action == "add_plan":
-            plans.append({"id": str(uuid.uuid4())[:6], "label": label, "days": days, "price": price})
+            plans.append({"id": str(uuid.uuid4())[:6], "label": label, "days": days, "price": price, "usdt": usdt_val})
             save_plans(plans)
             set_admin_state(None)
-            bot.send_message(ADMIN_ID, f"✅ Naya Plan Add Ho Gaya!\n\n🏷️ {label}\n📅 {days} Days\n💵 ₹{price}", reply_markup=admin_plans_markup())
+            bot.send_message(ADMIN_ID, f"✅ Naya Plan Add Ho Gaya!\n\n🏷️ {label}\n📅 {days} Days\n💵 ₹{price} | ${format_usdt(usdt_val)} USDT", reply_markup=admin_plans_markup())
         else:
             pid = state.get("plan_id")
             for p in plans:
                 if p['id'] == pid:
-                    p['days'] = days
-                    p['price'] = price
-                    p['label'] = label
+                    p['days'], p['price'], p['usdt'], p['label'] = days, price, usdt_val, label
                     break
             save_plans(plans)
             set_admin_state(None)
-            bot.send_message(ADMIN_ID, "✅ Plan Update Ho Gaya!", reply_markup=admin_plans_markup())
+            bot.send_message(ADMIN_ID, f"✅ Plan Update Ho Gaya!\n\n🏷️ {label}\n📅 {days} Days\n💵 ₹{price} | ${format_usdt(usdt_val)} USDT", reply_markup=admin_plans_markup())
         return
 
     if action == "approve":
@@ -507,6 +618,181 @@ def handle_admin_input(message):
         set_admin_state(None)
         bot.send_message(ADMIN_ID, "✅ Lock message update ho gaya!", reply_markup=admin_home_markup())
         return
+
+@bot.message_handler(content_types=['photo', 'document', 'text'], func=lambda m: get_user_state(m.from_user.id) is not None)
+def handle_user_screenshot(message):
+    uid = message.from_user.id
+    state = get_user_state(uid)
+    if not state or state.get("action") != "awaiting_ss":
+        return
+
+    is_photo = message.content_type == 'photo'
+    is_img_doc = message.content_type == 'document' and message.document.mime_type and message.document.mime_type.startswith('image/')
+
+    if not is_photo and not is_img_doc:
+        bot.reply_to(message, "📸 Please payment ka Screenshot (Photo) bhejein, ya cancel karne ke liye /cancel likhein.")
+        return
+
+    set_user_state(uid, None)
+    req_id = str(uuid.uuid4())[:8]
+    method = state['method']
+    fid = state['fid']
+    mins = state['mins']
+    price = state['price']
+    usd_price = state['usd_price']
+    name = message.from_user.first_name or "User"
+    username = message.from_user.username
+    user_display = f"{name} (@{username})" if username else name
+
+    pending_col.insert_one({
+        "req_id": req_id,
+        "user_id": uid,
+        "user_name": name,
+        "username": username,
+        "method": method,
+        "fid": fid,
+        "mins": mins,
+        "price": price,
+        "usd_price": usd_price,
+        "status": "pending",
+        "created_at": datetime.now()
+    })
+
+    days_text = format_days_from_mins(mins)
+    caption = (
+        f"📩 New {method} Payment Screenshot!\n\n"
+        f"👤 User: {user_display}\n"
+        f"🆔 User ID: {uid}\n"
+        f"💳 Method: {method}\n"
+        f"💵 Amount: ${usd_price} USDT (₹{price})\n"
+        f"📅 Plan: {days_text}"
+    )
+    if message.caption:
+        caption += f"\n📝 Note: {message.caption}"
+
+    markup = InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        InlineKeyboardButton("✅ Approve", callback_data=f"mapp_{req_id}"),
+        InlineKeyboardButton("❌ Unapprove", callback_data=f"mrej_{req_id}")
+    )
+
+    if is_photo:
+        bot.send_photo(ADMIN_ID, message.photo[-1].file_id, caption=caption, reply_markup=markup)
+    else:
+        bot.send_document(ADMIN_ID, message.document.file_id, caption=caption, reply_markup=markup)
+
+    bot.reply_to(message, "✅ Aapka screenshot Admin ko bhej diya gaya hai!\n⏳ Admin check karke approve karega, fir aapko turant Prime & Content link mil jayega.")
+
+@bot.callback_query_handler(func=lambda call: (call.data.startswith('mapp_') or call.data.startswith('mrej_')) and call.from_user.id == ADMIN_ID)
+def handle_manual_decision(call):
+    bot.answer_callback_query(call.id)
+    action, req_id = call.data.split('_', 1)
+    req = pending_col.find_one({"req_id": req_id})
+    if not req:
+        return bot.send_message(ADMIN_ID, "❌ Request record nahi mila.")
+
+    days_text = format_days_from_mins(req['mins'])
+    base_caption = call.message.caption or f"User: {req['user_id']} | {req['method']} | ${req['usd_price']}"
+    base_caption = base_caption.split("\n\n📌 Status:")[0]
+
+    if action == "mapp":
+        if req.get("status") == "approved":
+            return
+        expiry = int((datetime.now() + timedelta(minutes=int(req['mins']))).timestamp())
+        users_col.update_one({"user_id": req['user_id']}, {"$set": {"expiry": expiry}}, upsert=True)
+        pending_col.update_one({"req_id": req_id}, {"$set": {"status": "approved"}})
+
+        link_data = links_col.find_one({"file_id": req['fid']})
+        if link_data:
+            bot.send_message(req['user_id'], f"✅ {req['method']} Payment Approved!\n👑 Prime activated for {days_text}.\n\n🍿 Your Content:\n{link_data['url']}", disable_web_page_preview=True)
+        else:
+            bot.send_message(req['user_id'], f"✅ {req['method']} Payment Approved!\n👑 Prime activated for {days_text}.")
+
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("❌ Unapprove (Revoke Prime)", callback_data=f"mrej_{req_id}"))
+        new_cap = f"{base_caption}\n\n📌 Status: ✅ APPROVED ({get_expiry_date(expiry)})"
+        try:
+            bot.edit_message_caption(caption=new_cap, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=markup)
+        except Exception:
+            bot.send_message(ADMIN_ID, f"✅ User {req['user_id']} Approved!")
+
+    elif action == "mrej":
+        if req.get("status") == "rejected":
+            return
+        was_approved = req.get("status") == "approved"
+        pending_col.update_one({"req_id": req_id}, {"$set": {"status": "rejected"}})
+        if was_approved:
+            users_col.update_one({"user_id": req['user_id']}, {"$set": {"expiry": 0}})
+            bot.send_message(req['user_id'], "❌ Your Prime membership has been Unapproved/Revoked by Admin.")
+        else:
+            bot.send_message(req['user_id'], f"❌ Aapka {req['method']} payment screenshot Admin ne Unapprove/Reject kar diya hai.")
+
+        new_cap = f"{base_caption}\n\n📌 Status: ❌ UNAPPROVED / REJECTED"
+        try:
+            bot.edit_message_caption(caption=new_cap, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=None)
+        except Exception:
+            bot.send_message(ADMIN_ID, f"❌ User {req['user_id']} Unapproved!")
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('plan_'))
+def choose_payment_method(call):
+    bot.answer_callback_query(call.id)
+    parts = call.data.split('_')
+    fid, mins, price = parts[1], parts[2], parts[3]
+    usd_price = parts[4] if len(parts) > 4 else str(inr_to_usd(price))
+
+    mp = get_manual_pay_settings()
+    if not mp['binance'] and not mp['paypal']:
+        call.data = f"pay_{fid}_{mins}_{price}"
+        create_razorpay_link(call)
+        return
+
+    days_text = format_days_from_mins(mins)
+    markup = InlineKeyboardMarkup(row_width=1)
+    markup.add(InlineKeyboardButton(f"💳 Pay ₹{price} (UPI / Card - Instant)", callback_data=f"pay_{fid}_{mins}_{price}"))
+    if mp['binance']:
+        markup.add(InlineKeyboardButton(f"🟡 Pay ${usd_price} USDT (Direct Binance)", callback_data=f"mpay_binance_{fid}_{mins}_{price}_{usd_price}"))
+    if mp['paypal']:
+        markup.add(InlineKeyboardButton(f"🅿️ Pay ${usd_price} (Direct PayPal)", callback_data=f"mpay_paypal_{fid}_{mins}_{price}_{usd_price}"))
+    bot.send_message(
+        call.message.chat.id,
+        f"💳 Select Payment Method\n\n📅 Plan: {days_text}\n💵 Indian Price: ₹{price}\n🌐 International Price: ${usd_price} USDT",
+        reply_markup=markup
+    )
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('mpay_'))
+def start_manual_payment(call):
+    bot.answer_callback_query(call.id)
+    parts = call.data.split('_')
+    method_key, fid, mins, price = parts[1], parts[2], parts[3], parts[4]
+    usd_price = parts[5] if len(parts) > 5 else str(inr_to_usd(price))
+
+    mp = get_manual_pay_settings()
+    details = mp.get(method_key)
+    if not details:
+        return bot.send_message(call.message.chat.id, "❌ Ye payment method abhi available nahi hai.")
+
+    method_name = "Binance" if method_key == "binance" else "PayPal"
+    days_text = format_days_from_mins(mins)
+
+    set_user_state(call.from_user.id, {
+        "action": "awaiting_ss",
+        "method": method_name,
+        "fid": fid,
+        "mins": mins,
+        "price": price,
+        "usd_price": usd_price
+    })
+
+    bot.send_message(
+        call.message.chat.id,
+        f"{'🟡' if method_key == 'binance' else '🅿️'} {method_name} Payment Details\n\n"
+        f"📅 Plan: {days_text}\n"
+        f"💵 Pay Amount: ${usd_price} USDT (₹{price})\n\n"
+        f"📋 Payment Info:\n{details}\n\n"
+        f"📸 Payment karne ke baad uska Screenshot isi chat me bhejo.\n"
+        f"(Cancel karne ke liye /cancel likhein)",
+        disable_web_page_preview=True
+    )
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('pay_'))
 def create_razorpay_link(call):
