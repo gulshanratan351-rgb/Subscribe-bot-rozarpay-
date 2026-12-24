@@ -945,5 +945,19 @@ def check_payment(call):
                 return
             expiry = int((datetime.now() + timedelta(minutes=int(order['mins']))).timestamp())
             users_col.update_one({"user_id": order['user_id']}, {"$set": {"expiry": expiry}}, upsert=True)
-            link_data = links_col.find_one({"
-# === PART 1 END ===
+            link_data = links_col.find_one({"file_id": order['fid']})
+            if link_data:
+                bot.send_message(call.message.chat.id, f"✅ Payment Successful!\n\n🍿 Your Content:\n{link_data['url']}", disable_web_page_preview=True)
+            else:
+                bot.send_message(call.message.chat.id, "✅ Payment Successful! Access granted.")
+            notify_admin_purchase(order, expiry, "Check Payment Button")
+            return
+        bot.send_message(call.message.chat.id, "⏳ Payment pending.\nComplete payment first.")
+    except Exception as e:
+        bot.send_message(call.message.chat.id, f"⚠️ Error: {str(e)}")
+
+if __name__ == '__main__':
+    bot.remove_webhook()
+    time.sleep(1)
+    bot.set_webhook(url=f"{WEBHOOK_URL}/{BOT_TOKEN}")
+    app.run(host='0.0.0.0', port=int(os.environ.get("PORT", 5000)))
