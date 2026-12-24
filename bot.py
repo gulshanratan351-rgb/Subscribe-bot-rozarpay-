@@ -422,8 +422,54 @@ def manual_approve(message):
             return bot.reply_to(message, "❌ Format: /approve User_ID Days")
         target_id, days = int(args[1]), int(args[2])
         expiry = int((datetime.now() + timedelta(days=days)).timestamp())
-        users_col
-        # === PART 2 START ===
+        users_col.update_one({"user_id": target_id}, {"$set": {"expiry": expiry}}, upsert=True)
+        bot.send_message(target_id, f"✅ Congratulations!\nAdmin has activated your Prime for {days} days.")
+        bot.reply_to(message, f"✅ User {target_id} approved for {days} days.")
+    except Exception as e:
+        bot.reply_to(message, f"⚠️ Error: {str(e)}")
+
+@bot.message_handler(commands=['unapprove', 'deactivate'], func=lambda m: m.from_user.id == ADMIN_ID)
+def deapprove_user(message):
+    set_admin_state(None)
+    try:
+        target_id = message.reply_to_message.from_user.id if message.reply_to_message else (int(message.text.split()[1]) if len(message.text.split()) > 1 else None)
+        if target_id:
+            users_col.update_one({"user_id": target_id}, {"$set": {"expiry": 0}})
+            bot.send_message(target_id, "❌ Your Prime membership has been revoked by Admin.")
+            bot.reply_to(message, f"✅ User {target_id} ko Deapprove kar diya gaya hai.")
+        else:
+            bot.reply_to(message, "❌ Use: /unapprove 12345")
+    except Exception as e:
+        bot.reply_to(message, f"⚠️ Error: {str(e)}")
+
+@bot.message_handler(commands=['broadcast'], func=lambda m: m.from_user.id == ADMIN_ID)
+def broadcast_msg(message):
+    set_admin_state(None)
+    msg = bot.send_message(ADMIN_ID, "📢 Send the message you want to broadcast to ALL users:")
+    bot.register_next_step_handler(msg, start_broadcasting)
+
+def start_broadcasting(message):
+    count = 0
+    for user in users_col.find({}):
+        try:
+            bot.copy_message(user['user_id'], ADMIN_ID, message.message_id)
+            count += 1
+            time.sleep(0.1)
+        except:
+            pass
+    bot.send_message(ADMIN_ID, f"✅ Broadcast sent to {count} users.")
+
+@bot.message_handler(commands=['short'], func=lambda m: m.from_user.id == ADMIN_ID)
+def short_link(message):
+    set_admin_state(None)
+    msg = bot.reply_to(message, "🔗 Paste the original link to shorten:")
+    bot.register_next_step_handler(msg, save_link)
+
+def save_link(message):
+    file_id = str(uuid.uuid4())[:8].lower()
+    links_col.insert_one({"file_id": file_id, "url": message.text})
+    bot.send_message(ADMIN_ID, f"✅ Link Created!\n\nURL: https://t.me/{bot.get_me().username}?start=vid_{file_id}")
+
 @bot.message_handler(commands=['start'])
 def handle_start(message):
     uid = message.from_user.id
