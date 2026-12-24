@@ -65,23 +65,33 @@ def format_days_from_mins(mins):
     mins = int(mins)
     return f"{mins // 1440} Days" if mins % 1440 == 0 else f"{round(mins / 1440, 2)} Days"
 
+def is_prime(uid):
+    user = users_col.find_one({"user_id": uid})
+    return user and user.get('expiry', 0) > datetime.now().timestamp()
+
+def get_expiry_date(timestamp):
+    return datetime.fromtimestamp(timestamp).strftime('%d %b %Y, %I:%M %p')
+
 def notify_admin_purchase(order, expiry, source):
-    days_text = format_days_from_mins(order['mins'])
-    price = order.get('price', 'N/A')
-    uid = order['user_id']
-    name = order.get('user_name') or "User"
-    username = order.get('username')
-    user_display = f"{name} (@{username})" if username else name
-    msg = (
-        f"💰 New Prime Purchase!\n\n"
-        f"👤 User: {user_display}\n"
-        f"🆔 User ID: {uid}\n"
-        f"💵 Amount: ₹{price}\n"
-        f"📅 Plan: {days_text}\n"
-        f"⏳ Expiry: {get_expiry_date(expiry)}\n"
-        f"⚡ Method: {source}"
-    )
-    bot.send_message(ADMIN_ID, msg)
+    try:
+        days_text = format_days_from_mins(order['mins'])
+        price = order.get('price', 'N/A')
+        uid = order['user_id']
+        name = order.get('user_name') or "User"
+        username = order.get('username')
+        user_display = f"{name} (@{username})" if username else name
+        msg = (
+            f"💰 New Prime Purchase!\n\n"
+            f"👤 User: {user_display}\n"
+            f"🆔 User ID: {uid}\n"
+            f"💵 Amount: ₹{price}\n"
+            f"📅 Plan: {days_text}\n"
+            f"⏳ Expiry: {get_expiry_date(expiry)}\n"
+            f"⚡ Method: {source}"
+        )
+        bot.send_message(ADMIN_ID, msg)
+    except Exception as e:
+        print("Admin Notify Error:", e)
 
 @app.route('/')
 def home():
@@ -116,13 +126,6 @@ def razorpay_webhook():
     except Exception as e:
         print("Webhook Error:", e)
     return "OK", 200
-
-def is_prime(uid):
-    user = users_col.find_one({"user_id": uid})
-    return user and user.get('expiry', 0) > datetime.now().timestamp()
-
-def get_expiry_date(timestamp):
-    return datetime.fromtimestamp(timestamp).strftime('%d %b %Y, %I:%M %p')
 
 def admin_home_markup():
     markup = InlineKeyboardMarkup(row_width=2)
@@ -176,8 +179,9 @@ def admin_callbacks(call):
     def update_msg(text, markup=None):
         try:
             bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id, reply_markup=markup)
-        except Exception:
-            bot.send_message(chat_id, text, reply_markup=markup)
+        except Exception as e:
+            if "message is not modified" not in str(e).lower():
+                bot.send_message(chat_id, text, reply_markup=markup)
 
     if data == "adm_close":
         set_admin_state(None)
@@ -228,10 +232,14 @@ def admin_callbacks(call):
         return
     if data.startswith("adm_edit_plan_"):
         pid = data.replace("adm_edit_plan_", "")
+        plan = next((p for p in get_plans() if p['id'] == pid), None)
+        if not plan:
+            update_msg("❌ Plan nahi mila.", admin_plans_markup())
+            return
         set_admin_state({"action": "edit_plan", "plan_id": pid})
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("🔙 Cancel", callback_data="adm_plans"))
-        update_msg("✏️ Edit Plan (Days & ₹)\n\nNaya format bhejo: Days Price [Optional Name]\nExample 1: 7 79\nExample 2: 30 199 👑 1 Month Offer\n\nCancel ke liye /cancel likhein.", markup)
+        update_msg(f"✏️ Edit Plan ({plan['label']})\n\nNaya format bhejo: Days Price [Optional Name]\nExample 1: 7 79\nExample 2: 30 199 👑 1 Month Offer\n\nCancel ke liye /cancel likhein.", markup)
         return
     if data.startswith("adm_del_plan_"):
         pid = data.replace("adm_del_plan_", "")
@@ -298,6 +306,7 @@ def admin_callbacks(call):
 
 @bot.message_handler(commands=['stats'], func=lambda m: m.from_user.id == ADMIN_ID)
 def stats_handler(message):
+    set_admin_state(None)
     total_users = users_col.count_documents({})
     active_prime = users_col.count_documents({"expiry": {"$gt": datetime.now().timestamp()}})
     total_links = links_col.count_documents({})
@@ -305,6 +314,7 @@ def stats_handler(message):
 
 @bot.message_handler(commands=['approve'], func=lambda m: m.from_user.id == ADMIN_ID)
 def manual_approve(message):
+    set_admin_state(None)
     try:
         args = message.text.split()
         if len(args) < 3:
@@ -320,6 +330,7 @@ def manual_approve(message):
 
 @bot.message_handler(commands=['unapprove', 'deactivate'], func=lambda m: m.from_user.id == ADMIN_ID)
 def deapprove_user(message):
+    set_admin_state(None)
     try:
         target_id = message.reply_to_message.from_user.id if message.reply_to_message else (int(message.text.split()[1]) if len(message.text.split()) > 1 else None)
         if target_id:
@@ -333,6 +344,7 @@ def deapprove_user(message):
 
 @bot.message_handler(commands=['broadcast'], func=lambda m: m.from_user.id == ADMIN_ID)
 def broadcast_msg(message):
+    set_admin_state(None)
     msg = bot.send_message(ADMIN_ID, "📢 Send the message you want to broadcast to ALL users:")
     bot.register_next_step_handler(msg, start_broadcasting)
 
@@ -349,15 +361,21 @@ def start_broadcasting(message):
 
 @bot.message_handler(commands=['short'], func=lambda m: m.from_user.id == ADMIN_ID)
 def short_link(message):
+    set_admin_state(None)
     msg = bot.reply_to(message, "🔗 Paste the original link to shorten:")
     bot.register_next_step_handler(msg, save_link)
 
 def save_link(message):
     file_id = str(uuid.uuid4())[:8].lower()
     links_col.insert_one({"file_id": file_id, "url": message.text})
-    @bot.message_handler(commands=['start'])
+    bot.send_message(ADMIN_ID, f"✅ Link Created!\n\nURL: https://t.me/{bot.get_me().username}?start=vid_{file_id}")
+# === PART 1 END ===
+# === PART 2 START ===
+@bot.message_handler(commands=['start'])
 def handle_start(message):
     uid = message.from_user.id
+    if uid == ADMIN_ID:
+        set_admin_state(None)
     users_col.update_one({"user_id": uid}, {"$setOnInsert": {"joined": datetime.now()}}, upsert=True)
     match = re.search(r'(?:vid_)?([a-zA-Z0-9]{8})', message.text)
     msgs = get_bot_messages()
@@ -557,4 +575,3 @@ if __name__ == '__main__':
     time.sleep(1)
     bot.set_webhook(url=f"{WEBHOOK_URL}/{BOT_TOKEN}")
     app.run(host='0.0.0.0', port=int(os.environ.get("PORT", 5000)))
-    bot.send_message(ADMIN_ID, f"✅ Link Created!\n\nURL: https://t.me/{bot.get_me().username}?start=vid_{file_id}")
